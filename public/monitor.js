@@ -181,6 +181,99 @@
     ];
     var GENERIC_BEACON = /\/(collect|track|pixel|beacon|tr|conv)(\?|\/|$)/i;
 
+    // ── Call-site enrichment queue ───────────────────────────────────────
+    // wrapGtag/wrapFbq/wrapTtq below used to enqueue an event directly the
+    // moment gtag()/fbq()/ttq.track() was called. That was a real bug: the
+    // resulting network request then ALSO got caught independently by the
+    // fetch/XHR/beacon/image interception further down, so every single
+    // gtag-based event was being recorded twice — once from the call site
+    // (always marked "ok," regardless of whether the network request later
+    // actually succeeded), once from the real network layer. Now call-site
+    // hooks only record the rich parameters (item_id, transaction_id, the
+    // full param object) into this short-lived queue; the network layer
+    // remains the ONLY thing that enqueues an event, and it consumes a
+    // matching queue entry to enrich itself when one exists.
+    //
+    // This block MUST be declared before drainEarlyBuffer() runs, below —
+    // drainEarlyBuffer calls classifyUrl(), which calls consumePendingParams(),
+    // which reads pendingCallSiteParams. It was previously declared much
+    // later in the file (after classifyUrl's own definition), which worked
+    // fine for every network-triggered call — those only fire later,
+    // asynchronously, after this whole function has finished running once.
+    // drainEarlyBuffer's very first call is synchronous, though, and runs
+    // immediately if the GTM early-patch snippet already buffered
+    // something — exactly the "catch GA4's first hit before the main
+    // script loads" scenario this whole system exists for. At that point
+    // pendingCallSiteParams hadn't been assigned yet (only hoisted as
+    // undefined), which is what threw "Cannot read properties of
+    // undefined (reading 'length')".
+    var pendingCallSiteParams = [];
+    function recordPendingParams(vendor, eventName, params) {
+      pendingCallSiteParams.push({ vendor: vendor, event_name: eventName, params: params || {}, ts: Date.now() });
+      if (pendingCallSiteParams.length > 50) pendingCallSiteParams.shift();
+    }
+    function consumePendingParams(vendor, eventName) {
+      var now = Date.now();
+      for (var i = pendingCallSiteParams.length - 1; i >= 0; i--) {
+        var entry = pendingCallSiteParams[i];
+        if (entry.vendor === vendor && entry.event_name === eventName && now - entry.ts < 3000) {
+          pendingCallSiteParams.splice(i, 1);
+          return entry.params;
+        }
+      }
+      return null;
+    }
+    function buildParamFingerprint(params) {
+      try {
+        var keys = Object.keys(params || {})
+          .filter(function (k) { return k !== "send_to" && k !== "event_callback"; })
+          .sort();
+        var normalized = keys.map(function (k) {
+          var v = params[k];
+          if (typeof v === "number") v = Math.round(v * 100) / 100; // normalize float noise
+          return k + "=" + String(v).trim();
+        });
+        return normalized.join("&");
+      } catch (e) {
+        return null;
+      }
+    }
+    // Fallback identifier extraction straight from the URL, for cases with
+    // no matching call-site entry (network-only vendors, or a request that
+    // arrived outside the 3s correlation window).
+    function extractIdentifiersFromUrl(url, vendor) {
+      var out = {};
+      if (vendor !== "ga4") return out;
+      try {
+        var params = new URL(url, location.href).searchParams;
+        var txn = params.get("epn.transaction_id") || params.get("ep.transaction_id") || params.get("transaction_id");
+        var item = params.get("epn.item_id") || params.get("ep.item_id") || params.get("item_id");
+        if (txn) out.transaction_id = txn;
+        if (item) out.item_id = item;
+      } catch (e) {}
+      return out;
+    }
+    // Presence (not decoded value) of Google's Consent Mode signal on the
+    // real outgoing request — ground truth independent of whether we
+    // happened to catch the site's own gtag('consent', ...) call. Only
+    // meaningful for GA4/Google Ads, which is what Consent Mode governs.
+    function hasConsentParamsInUrl(url, vendor) {
+      if (vendor !== "ga4" && vendor !== "google_ads") return null;
+      try {
+        var params = new URL(url, location.href).searchParams;
+        return params.has("gcs") || params.has("gcd");
+      } catch (e) {
+        return null;
+      }
+    }
+    function buildConsentState(requestConsentPresent) {
+      var base = currentConsentState() || {};
+      if (requestConsentPresent !== undefined && requestConsentPresent !== null) {
+        return Object.assign({}, base, { request_consent_present: requestConsentPresent });
+      }
+      return base;
+    }
+
     // Drain window.__ga4fix_buffer on a recurring timer, not just once —
     // this is what actually fixes vendor scripts that cache the early-patch
     // reference and keep feeding it events for the rest of the page's life
@@ -594,85 +687,6 @@
 
       out.request_consent_present = hasConsentParamsInUrl(url, vendor);
       return out;
-    }
-
-    // ── Call-site enrichment queue ───────────────────────────────────────
-    // wrapGtag/wrapFbq/wrapTtq below used to enqueue an event directly the
-    // moment gtag()/fbq()/ttq.track() was called. That was a real bug: the
-    // resulting network request then ALSO got caught independently by the
-    // fetch/XHR/beacon/image interception further down, so every single
-    // gtag-based event was being recorded twice — once from the call site
-    // (always marked "ok," regardless of whether the network request later
-    // actually succeeded), once from the real network layer. Now call-site
-    // hooks only record the rich parameters (item_id, transaction_id, the
-    // full param object) into this short-lived queue; the network layer
-    // remains the ONLY thing that enqueues an event, and it consumes a
-    // matching queue entry to enrich itself when one exists.
-    var pendingCallSiteParams = [];
-    function recordPendingParams(vendor, eventName, params) {
-      pendingCallSiteParams.push({ vendor: vendor, event_name: eventName, params: params || {}, ts: Date.now() });
-      if (pendingCallSiteParams.length > 50) pendingCallSiteParams.shift();
-    }
-    function consumePendingParams(vendor, eventName) {
-      var now = Date.now();
-      for (var i = pendingCallSiteParams.length - 1; i >= 0; i--) {
-        var entry = pendingCallSiteParams[i];
-        if (entry.vendor === vendor && entry.event_name === eventName && now - entry.ts < 3000) {
-          pendingCallSiteParams.splice(i, 1);
-          return entry.params;
-        }
-      }
-      return null;
-    }
-    function buildParamFingerprint(params) {
-      try {
-        var keys = Object.keys(params || {})
-          .filter(function (k) { return k !== "send_to" && k !== "event_callback"; })
-          .sort();
-        var normalized = keys.map(function (k) {
-          var v = params[k];
-          if (typeof v === "number") v = Math.round(v * 100) / 100; // normalize float noise
-          return k + "=" + String(v).trim();
-        });
-        return normalized.join("&");
-      } catch (e) {
-        return null;
-      }
-    }
-    // Fallback identifier extraction straight from the URL, for cases with
-    // no matching call-site entry (network-only vendors, or a request that
-    // arrived outside the 3s correlation window).
-    function extractIdentifiersFromUrl(url, vendor) {
-      var out = {};
-      if (vendor !== "ga4") return out;
-      try {
-        var params = new URL(url, location.href).searchParams;
-        var txn = params.get("epn.transaction_id") || params.get("ep.transaction_id") || params.get("transaction_id");
-        var item = params.get("epn.item_id") || params.get("ep.item_id") || params.get("item_id");
-        if (txn) out.transaction_id = txn;
-        if (item) out.item_id = item;
-      } catch (e) {}
-      return out;
-    }
-    // Presence (not decoded value) of Google's Consent Mode signal on the
-    // real outgoing request — ground truth independent of whether we
-    // happened to catch the site's own gtag('consent', ...) call. Only
-    // meaningful for GA4/Google Ads, which is what Consent Mode governs.
-    function hasConsentParamsInUrl(url, vendor) {
-      if (vendor !== "ga4" && vendor !== "google_ads") return null;
-      try {
-        var params = new URL(url, location.href).searchParams;
-        return params.has("gcs") || params.has("gcd");
-      } catch (e) {
-        return null;
-      }
-    }
-    function buildConsentState(requestConsentPresent) {
-      var base = currentConsentState() || {};
-      if (requestConsentPresent !== undefined && requestConsentPresent !== null) {
-        return Object.assign({}, base, { request_consent_present: requestConsentPresent });
-      }
-      return base;
     }
 
     function wrapGtag() {
