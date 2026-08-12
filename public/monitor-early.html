@@ -1,0 +1,68 @@
+<script>
+/*! GA4FIX early patch — paste this FIRST, in the same Custom HTML tag, before
+    the monitor.js <script src> line. This has zero network dependency: it
+    runs the instant GTM executes the tag, closing the race where a vendor's
+    own SDK (e.g. GTM's native GA4 tag) fires before an externally-loaded
+    script has finished downloading. It only records raw URLs into a buffer;
+    the full monitor.js drains and classifies them once it loads. */
+(function () {
+  if (window.__ga4fix_native) return; // already installed this pageview
+  window.__ga4fix_native = {
+    fetch: window.fetch,
+    xhrOpen: XMLHttpRequest.prototype.open,
+    xhrSend: XMLHttpRequest.prototype.send,
+    sendBeacon: navigator.sendBeacon && navigator.sendBeacon.bind(navigator),
+    imgSrcDescriptor: Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")
+  };
+  window.__ga4fix_buffer = window.__ga4fix_buffer || [];
+  function record(url, method) {
+    // Defensive: window.__ga4fix_buffer should always be a live array (the
+    // full monitor.js drains it continuously and never nulls it), but this
+    // guard exists so a stale cached reference to this wrapper can never
+    // throw and accidentally block the real underlying call.
+    if (url && window.__ga4fix_buffer) window.__ga4fix_buffer.push({ url: String(url), method: method, ts: Date.now() });
+  }
+
+  var nf = window.__ga4fix_native.fetch;
+  if (nf) {
+    window.fetch = function (input) {
+      record(typeof input === "string" ? input : input && input.url, "fetch");
+      return nf.apply(this, arguments);
+    };
+  }
+
+  var no = window.__ga4fix_native.xhrOpen;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__ga4fix_u = url;
+    return no.apply(this, arguments);
+  };
+  var ns = window.__ga4fix_native.xhrSend;
+  XMLHttpRequest.prototype.send = function () {
+    record(this.__ga4fix_u, "xhr");
+    return ns.apply(this, arguments);
+  };
+
+  var nb = window.__ga4fix_native.sendBeacon;
+  if (nb) {
+    navigator.sendBeacon = function (url, data) {
+      record(url, "beacon");
+      return nb(url, data);
+    };
+  }
+
+  try {
+    var d = window.__ga4fix_native.imgSrcDescriptor;
+    if (d && d.set) {
+      Object.defineProperty(HTMLImageElement.prototype, "src", {
+        configurable: true,
+        enumerable: d.enumerable,
+        get: d.get,
+        set: function (url) {
+          record(url, "image");
+          return d.set.call(this, url);
+        }
+      });
+    }
+  } catch (e) {}
+})();
+</script>
